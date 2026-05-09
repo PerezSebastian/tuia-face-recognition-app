@@ -12,9 +12,13 @@ from lib.schemas import EmbeddingRecord, FaceDetection, PredictResult, AlignedFa
 from lib.storage.base import EmbeddingStoreProtocol
 import os 
 import logging
+from facenet_pytorch import MTCNN
 
 logger = logging.getLogger(__name__)
 
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+FACE_IMAGE_SIZE = 160
+MIN_FACE_CONFIDENCE = 0.90
 
 class FaceService:
     def __init__(
@@ -82,7 +86,34 @@ class FaceService:
         Each box is (x1, y1, x2, y2) in pixels (InsightFace convention).
         Return a list of tuples with the coordinates of the faces detected in the image.
         """
-        raise NotImplementedError("Not implemented")
+
+        pil_image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        detector = MTCNN(
+            image_size=FACE_IMAGE_SIZE,
+            margin=20,
+            keep_all=True,
+            post_process=False,
+            device=DEVICE,
+        )
+
+        boxes, probs, landmarks = detector.detect(pil_image, landmarks=True)
+
+        if boxes is None or probs is None:
+            return []
+
+        detected_faces = []
+
+        for i, box in enumerate(boxes):
+            prob = probs[i]
+
+            if prob is None or prob < MIN_FACE_CONFIDENCE:
+                continue
+
+            detected_faces.append(
+                (int(box[0]), int(box[1]), int(box[2]), int(box[3]))
+            )
+
+        return detected_faces
 
 
     def align_face(
@@ -92,14 +123,79 @@ class FaceService:
         Crop using box (x1, y1, x2, y2) and run FaceAnalysis on the crop.
         Return an AlignedFace object.
         """
-        raise NotImplementedError("Not implemented")
+
+        x1, y1, x2, y2 = [int(v) for v in box]
+        h, w = image.shape[:2]
+        x1, y1 = max(0, x1), max(0, y1)
+        x2, y2 = min(w, x2), min(h, y2)
+
+        cropped_image = image[y1:y2, x1:x2]
+
+        keypoints = None
+        try:
+            full_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+            detector = MTCNN(
+                image_size=FACE_IMAGE_SIZE,
+                margin=0,
+                keep_all=True,
+                post_process=False,
+                device=DEVICE,
+            )
+            boxes_det, _, landmarks_det = detector.detect(full_rgb, landmarks=True)
+
+            if boxes_det is not None and landmarks_det is not None:
+                cx_ref = (x1 + x2) / 2.0
+                cy_ref = (y1 + y2) / 2.0
+                best_idx = 0
+                best_dist = float("inf")
+                for idx, bd in enumerate(boxes_det):
+                    cx = (bd[0] + bd[2]) / 2.0
+                    cy = (bd[1] + bd[3]) / 2.0
+                    dist = (cx - cx_ref) ** 2 + (cy - cy_ref) ** 2
+                    if dist < best_dist:
+                        best_dist = dist
+                        best_idx = idx
+
+                lm = landmarks_det[best_idx]
+                keypoints = np.array([
+                    [lm[0][0] - x1, lm[0][1] - y1],  # left_eye
+                    [lm[1][0] - x1, lm[1][1] - y1],  # right_eye
+                    [lm[2][0] - x1, lm[2][1] - y1],  # nose
+                    [lm[3][0] - x1, lm[3][1] - y1],  # mouth_left
+                    [lm[4][0] - x1, lm[4][1] - y1],  # mouth_right
+                ], dtype=np.float32)
+        except Exception as e:
+            logger.warning(f"No se pudieron extraer keypoints: {e}")
+
+        return AlignedFace(
+            bbox=list(box),
+            keypoints=keypoints,
+            image=cropped_image
+        )
 
     def extract_embedding_from_face(self, face: AlignedFace) -> list[float]:
         """
         Extract embedding from face.
         Return a list of floats representing the embedding of the face.
         """
-        raise NotImplementedError("Not implemented")
+        image = face.image
+
+        if image is None or image.size == 0:
+            raise ValueError("Imagen de rostro vacía al extraer embedding.")
+
+        rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        rgb_resized = cv2.resize(rgb, (160, 160))
+        img_float = (rgb_resized.astype(np.float32) - 127.5) / 128.0
+        img_chw = np.transpose(img_float, (2, 0, 1))
+        img_tensor = torch.from_numpy(img_chw).unsqueeze(0).to(DEVICE)
+        
+        with torch.no_grad():
+            embedding_tensor = self.model(img_tensor)
+            
+        embedding = embedding_tensor[0].cpu().numpy().tolist()
+        face.embedding = embedding
+
+        return embedding
         
     def _cosine(self, a: np.ndarray, b: np.ndarray) -> float:
         denom = np.linalg.norm(a) * np.linalg.norm(b)
