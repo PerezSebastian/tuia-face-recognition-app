@@ -16,7 +16,7 @@ from facenet_pytorch import MTCNN
 
 logger = logging.getLogger(__name__)
 
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 FACE_IMAGE_SIZE = 160
 MIN_FACE_CONFIDENCE = 0.90
 
